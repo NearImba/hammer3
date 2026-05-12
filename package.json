@@ -1,0 +1,39 @@
+{
+  "name": "html-to-markdown",
+  "version": "1.0.0",
+  "description": "精准 HTML 内容提取与 Markdown 转换（基于 Readability + Turndown，无 LLM、确定性输出）",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "html2md": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "ts-node src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "ts-node examples/run-example.ts",
+    "clean": "rimraf dist"
+  },
+  "keywords": [
+    "html",
+    "markdown",
+    "readability",
+    "turndown",
+    "content-extraction"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@mozilla/readability": "^0.5.0",
+    "jsdom": "^24.1.0",
+    "turndown": "^7.2.0",
+    "turndown-plugin-gfm": "^1.0.2"
+  },
+  "devDependencies": {
+    "@types/jsdom": "^21.1.7",
+    "@types/node": "^20.14.0",
+    "@types/turndown": "^5.0.4",
+    "rimraf": "^5.0.7",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.5"
+  }
+}
