@@ -3,9 +3,7 @@
  *
  * 职责：把一个「文章列表 / 索引页」的 HTML 提取为 `{ title, items[] }`。
  *
- * 提取策略（优先级从高到低）：
- *   1) JSON-LD 嗅探：解析 <script type="application/ld+json"> 中的 ItemList
- *   2) 通用启发式：扫描 DOM，找出 ≥ N 个同签名兄弟组成的「卡片组」
+ * 提取策略：扫描 DOM，找出 ≥ N 个同签名兄弟组成的「卡片组」。
  *
  * 全程确定性，不依赖任何 LLM。
  */
@@ -52,7 +50,6 @@ const DEFAULT_LINK_DENSITY_THRESHOLD = 0.5;
  * 判断（已经过 preStrip 的）Document 是否更像「列表页」。
  *
  * 任一强信号命中即返回 true：
- *   • 含可解析的 JSON-LD ItemList
  *   • 能找到一组 ≥ N 个的重复兄弟卡片
  *   • 链接密度过高（导航 / 卡片墙）
  */
@@ -63,9 +60,6 @@ export function detectFeed(
   const minItems = opts.minItems ?? DEFAULT_MIN_ITEMS;
   const threshold = opts.linkDensityThreshold ?? DEFAULT_LINK_DENSITY_THRESHOLD;
 
-  if (extractFromJsonLd(document, "https://placeholder.local").length > 0) {
-    return true;
-  }
   if (findRepeatingGroup(document, minItems)) {
     return true;
   }
@@ -89,16 +83,6 @@ export function extractFeedFromDocument(
 ): FeedResult | null {
   const minItems = opts.minItems ?? DEFAULT_MIN_ITEMS;
 
-  // 1) JSON-LD 优先
-  const jsonItems = extractFromJsonLd(document, baseUrl);
-  if (jsonItems.length > 0) {
-    return {
-      title: extractPageTitle(document) ?? "",
-      items: jsonItems,
-    };
-  }
-
-  // 2) 重复兄弟启发式
   const group = findRepeatingGroup(document, minItems);
   if (!group) return null;
 
@@ -113,115 +97,6 @@ export function extractFeedFromDocument(
     title: extractPageTitle(document) ?? "",
     items,
   };
-}
-
-// ---------------------------------------------------------------------------
-// JSON-LD 嗅探
-// ---------------------------------------------------------------------------
-
-function extractFromJsonLd(document: Document, baseUrl: string): FeedItem[] {
-  const scripts = document.querySelectorAll(
-    'script[type="application/ld+json"]',
-  );
-  const collected: unknown[] = [];
-  scripts.forEach((script) => {
-    const raw = script.textContent;
-    if (!raw) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    collectItemLists(parsed, collected);
-  });
-
-  const items: FeedItem[] = [];
-  for (const raw of collected) {
-    const item = jsonLdElementToFeedItem(raw, baseUrl);
-    if (item) items.push(item);
-  }
-  return items;
-}
-
-function collectItemLists(node: unknown, out: unknown[]): void {
-  if (node === null || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const child of node) collectItemLists(child, out);
-    return;
-  }
-  const obj = node as Record<string, unknown>;
-  if (isListType(obj["@type"])) {
-    const elements = obj.itemListElement;
-    if (Array.isArray(elements)) {
-      for (const el of elements) out.push(el);
-    }
-  }
-  for (const value of Object.values(obj)) {
-    if (value && typeof value === "object") collectItemLists(value, out);
-  }
-}
-
-function isListType(type: unknown): boolean {
-  if (typeof type === "string") {
-    return type === "ItemList" || type === "CollectionPage";
-  }
-  if (Array.isArray(type)) {
-    return type.some((t) => t === "ItemList" || t === "CollectionPage");
-  }
-  return false;
-}
-
-function jsonLdElementToFeedItem(
-  raw: unknown,
-  baseUrl: string,
-): FeedItem | null {
-  if (!raw || typeof raw !== "object") return null;
-  const node = raw as Record<string, unknown>;
-
-  const inner =
-    node.item && typeof node.item === "object"
-      ? (node.item as Record<string, unknown>)
-      : node;
-
-  const link = safeResolve(
-    stringOf(inner.url) ?? stringOf(inner["@id"]) ?? "",
-    baseUrl,
-  );
-  const title = (stringOf(inner.name) ?? stringOf(inner.headline) ?? "").trim();
-  if (!title || !link) return null;
-
-  const summary = (stringOf(inner.description) ?? "").trim();
-  const date =
-    stringOf(inner.datePublished) ??
-    stringOf(inner.dateCreated) ??
-    stringOf(inner.dateModified) ??
-    "";
-
-  const tag = jsonLdExtractTags(inner.keywords);
-
-  return { title, summary, link, date, tag };
-}
-
-function jsonLdExtractTags(value: unknown): string[] {
-  if (typeof value === "string") {
-    return value
-      .split(/[,，]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  if (Array.isArray(value)) {
-    const out: string[] = [];
-    for (const v of value) {
-      if (typeof v === "string" && v.trim()) out.push(v.trim());
-    }
-    return out;
-  }
-  return [];
-}
-
-function stringOf(v: unknown): string | undefined {
-  return typeof v === "string" ? v : undefined;
 }
 
 // ---------------------------------------------------------------------------

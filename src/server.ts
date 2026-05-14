@@ -12,6 +12,9 @@
  * 输入：
  *   { url: string, mode?: 'article' | 'feed' | 'auto' }
  *
+ * 浏览器：始终通过 CDP 接管手动启动的真实 Chrome（见 fetcher.ts 头部注释）。
+ * 同 hostname 的请求自动按 SAME_HOST_MAX_CONCURRENCY（默认 2）排队。
+ *
  * 输出（固定结构）：
  *   {
  *     title: string,
