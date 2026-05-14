@@ -1,132 +1,111 @@
 /**
- * 精准 HTML 内容提取与 Markdown 转换
+ * 总入口：网页 → Markdown
  *
- * 流程：
- *   HTML → JSDOM → 预清洗 → Readability（启发式打分）
- *        → URL 绝对化 → 残留噪音剪枝 → Turndown(GFM)
- *        → 空白压缩 → Markdown
+ * 本文件只承担三件事：
+ *   1. 定义对外的公共类型（WebToMarkdownOptions / ExtractedArticle / PageMode）
+ *   2. 把入参按「页面模式」分发到对应管线：
+ *        - 详情页：./article.ts
+ *        - 列表/Feed 页：./feed.ts
+ *   3. 重新导出两条管线的核心类型，便于库使用者直接 import
  *
- * 纯确定性：全程规则/算法驱动，不依赖任何 LLM。
+ * 真正的算法实现分别住在 article.ts 与 feed.ts 中，本文件不参与具体提取。
  */
 
-/// <reference path="./types/turndown-plugin-gfm.d.ts" />
+import {
+  extractArticleFromDocument,
+  prepareArticleDocument,
+  type ArticleExtractOptions,
+  type ArticleExtractResult,
+} from "./article";
+import {
+  detectListMode,
+  extractFeed,
+  renderFeedMarkdown,
+  type FeedExtractResult,
+  type FeedOutputStyle,
+} from "./feed";
 
-import { JSDOM, VirtualConsole } from "jsdom";
-import { Readability, isProbablyReaderable } from "@mozilla/readability";
-import TurndownService from "turndown";
-import { gfm } from "turndown-plugin-gfm";
+export type {
+  ArticleExtractOptions,
+  ArticleExtractResult,
+} from "./article";
+
+export type {
+  FeedItem,
+  FeedExtractResult,
+  FeedOutputStyle,
+} from "./feed";
+
+export type {
+  FetchMode,
+  WaitUntilEvent,
+  BlockableResource,
+  FetcherOptions,
+} from "./fetcher";
+
+export type { SharedBrowserOptions } from "./renderer";
+export type { ServerConfig } from "./server";
+
+// 同时显式 re-export 详情页 / 列表页 / 抓取层 / 渲染单例 / HTTP 服务的公共入口
+export {
+  extractArticle,
+  extractArticleFromDocument,
+  prepareArticleDocument,
+} from "./article";
+export { extractFeed, renderFeedMarkdown, detectListMode } from "./feed";
+export { fetchHtml } from "./fetcher";
+export {
+  getSharedBrowser,
+  closeSharedBrowser,
+  isSharedBrowserReady,
+} from "./renderer";
+export { createServer } from "./server";
 
 // ---------------------------------------------------------------------------
 // 公共类型
 // ---------------------------------------------------------------------------
 
-export interface WebToMarkdownOptions {
-  /** 是否在 Markdown 顶部插入 `# title`（默认 true）。 */
-  includeTitle?: boolean;
-  /** 是否在 Markdown 顶部插入来源 URL（默认 false）。 */
-  includeSource?: boolean;
-  /**
-   * 是否给中文标点「追加」一个英文标点标记以提升 Readability 对中文网页的评分。
-   * 采用「零宽连字 \u200c + 英文逗号」作为哨兵附加在中文标点之后，Readability 会把
-   * 它计入段落标点数量；提取完成后再把哨兵删除。该策略**不会**修改原始字符，
-   * 因此对代码块、URL、英文原文完全安全。默认关闭。
-   */
-  normalizeCjkPunctuation?: boolean;
-  /** 预清洗阶段额外需要移除的选择器（广告、分享按钮、订阅条等）。 */
-  removeSelectors?: string[];
-  /**
-   * 允许在 Readability 无法识别正文时，用简易降级算法直接对 <body> 做转换。
-   * 默认 true。
-   */
-  enableFallback?: boolean;
-  /** 透传给 TurndownService 的选项。 */
-  turndownOptions?: TurndownService.Options;
-}
-
-export interface ExtractedArticle {
-  title: string | null;
-  byline: string | null;
-  excerpt: string | null;
-  siteName: string | null;
-  lang: string | null;
-  /** 提取后（绝对化 + 二次清洗）的 HTML 片段。 */
-  contentHtml: string;
-  /** 最终 Markdown 字符串。 */
-  markdown: string;
-  /** true 表示走了降级路径。 */
-  usedFallback: boolean;
-}
-
-// ---------------------------------------------------------------------------
-// 常量
-// ---------------------------------------------------------------------------
-
-/** 预清洗阶段：这些标签几乎总是噪音，直接删除。 */
-const HARD_STRIP_SELECTOR = [
-  "script",
-  "style",
-  "noscript",
-  "iframe",
-  "svg",
-  "canvas",
-  "object",
-  "embed",
-  "template",
-  "link",
-  "meta",
-  '[aria-hidden="true"]',
-  "[hidden]",
-  '[style*="display:none" i]',
-  '[style*="display: none" i]',
-  '[style*="visibility:hidden" i]',
-  '[style*="visibility: hidden" i]',
-].join(",");
-
 /**
- * 正文提取后再扫一遍，剔除内嵌在正文里的残留广告/分享按钮等。
- *
- * 使用 `[class~="ad"]` 这样的「token 精确匹配」，避免误伤 `admin`、`addon` 等
- * 合法类名。
+ * 页面模式：
+ *   - "article"：强制走文章详情页管线（Readability）
+ *   - "list"   ：强制走列表 / Feed 页管线
+ *   - "auto"   ：先按列表特征探测，命中则走列表管线，否则走文章管线（默认）
  */
-const DEFAULT_POST_STRIP_SELECTOR = [
-  // 广告
-  '[class~="ad"]',
-  '[class~="ads"]',
-  '[class~="advert"]',
-  '[class~="advertisement"]',
-  '[class~="advertising"]',
-  "[class*='advert' i]",
-  "[class*='promo' i]",
-  "[id*='advert' i]",
-  // 分享栏
-  "[class*='share' i]",
-  "[class*='social-share' i]",
-  "[class*='social-bar' i]",
-  "[id*='share' i]",
-  // 订阅/推荐阅读
-  "[class*='subscribe' i]",
-  "[class*='newsletter' i]",
-  "[class*='related-post' i]",
-  "[class*='related-article' i]",
-  // 角色
-  "[role='complementary']",
-  "[aria-label*='advert' i]",
-].join(",");
+export type PageMode = "auto" | "article" | "list";
 
-/** 给中文标点追加的哨兵序列：Readability 会把其中的英文逗号计入评分。 */
-const CJK_SENTINEL = "\u200c,";
-const CJK_PUNCT_REGEX = /([，。；：！？])/g;
+/**
+ * 总入口的 options。继承自详情页 options，并叠加 list 模式相关字段。
+ */
+export interface WebToMarkdownOptions extends ArticleExtractOptions {
+  /** 页面模式，默认 "auto"。 */
+  mode?: PageMode;
+  /** 列表模式的渲染样式，默认 "simple"。 */
+  listOutput?: FeedOutputStyle;
+  /** 列表模式下的重复兄弟最少条目数，默认 5。 */
+  listMinItems?: number;
+}
+
+/**
+ * 总入口的返回值：在 ArticleExtractResult 基础上追加路由信息。
+ * 列表模式下 `contentHtml` 为空字符串，`feed` 字段提供结构化卡片数据。
+ */
+export interface ExtractedArticle extends ArticleExtractResult {
+  /** 实际命中的页面模式：article | list。 */
+  mode: "article" | "list";
+  /** 仅在 mode==="list" 时存在，提供结构化的卡片数据。 */
+  feed?: FeedExtractResult;
+}
 
 // ---------------------------------------------------------------------------
-// 主入口
+// 总入口
 // ---------------------------------------------------------------------------
 
 /**
- * 将 HTML 字符串转换为仅包含正文的 Markdown。
+ * 将 HTML 字符串转换为 Markdown（仅返回 markdown 字符串）。
  *
  * @param html    原始 HTML 字符串。
  * @param baseUrl 页面原始 URL，用于将相对路径解析为绝对路径。必填。
- * @param options 可选参数。
+ * @param options 可选参数（含模式、列表渲染样式等）。
  */
 export function webToMarkdown(
   html: string,
@@ -137,7 +116,10 @@ export function webToMarkdown(
 }
 
 /**
- * 在返回 Markdown 的同时，暴露 Readability 元数据（标题、摘要等）。
+ * 将 HTML 字符串转换为 Markdown，并附带结构化元数据。
+ *
+ * 这是「文章详情页管线」与「列表/Feed 页管线」的总入口，自动按 `options.mode`
+ * 进行路由。每条管线的具体实现位于对应模块（article.ts / feed.ts）。
  */
 export function extract(
   html: string,
@@ -150,441 +132,91 @@ export function extract(
     );
   }
 
-  const {
-    includeTitle = true,
-    includeSource = false,
-    normalizeCjkPunctuation = false,
-    removeSelectors = [],
-    enableFallback = true,
-    turndownOptions,
-  } = options;
+  const mode: PageMode = options.mode ?? "auto";
 
-  // 1) 构建 DOM
-  const virtualConsole = new VirtualConsole();
-  virtualConsole.on("error", () => {
-    /* 吞掉 jsdom 解析 CSS / 资源报的 noise */
-  });
-  const dom = new JSDOM(html, { url: baseUrl, virtualConsole });
-  const document = dom.window.document;
-  const lang =
-    document.documentElement.getAttribute("lang") ??
-    document.documentElement.getAttribute("xml:lang") ??
-    null;
+  // 1) 准备 DOM（一次解析、一次预清洗，供探测 / 文章 / 列表三个分支共用）
+  const { document, lang } = prepareArticleDocument(html, baseUrl, options);
 
-  // 2) 预清洗：硬移除确定性噪音
-  //    注意 Readability 会剥离 class 属性，所以 class-based 过滤必须前置在此处。
-  preStrip(document, removeSelectors);
+  // 2) 模式判定：list / auto 探测命中 → 走列表管线
+  const listMinItems = options.listMinItems ?? 5;
+  const shouldGoList =
+    mode === "list" ||
+    (mode === "auto" && detectListMode(document, { listMinItems }));
 
-  // 2.1) 把 <code class="language-xxx"> 的语言标识落到 data-lang 上，
-  //      因为 Readability 会移除大多数 class，但保留 data-* 属性。
-  preserveCodeLanguage(document);
+  if (shouldGoList) {
+    const feedResult = runFeedPipeline(document, baseUrl, lang, {
+      listMinItems,
+      listOutput: options.listOutput ?? "simple",
+      includeTitle: options.includeTitle ?? true,
+      includeSource: options.includeSource ?? false,
+    });
+    if (feedResult) return feedResult;
 
-  // 3) 中文标点「附加」哨兵（不修改原字符，安全无副作用）
-  if (normalizeCjkPunctuation) {
-    appendCjkSentinel(document);
-  }
-
-  // 4) 可读性预判 + Readability 解析
-  //    克隆文档以避免 Readability 把原文档清空，影响降级策略。
-  const documentClone = document.cloneNode(true) as Document;
-  const readable = isProbablyReaderable(documentClone, {
-    minContentLength: 120,
-  });
-  let article: ReadabilityResult | null = null;
-  if (readable) {
-    article = new Readability(documentClone, {
-      keepClasses: false,
-      disableJSONLD: false,
-      classesToPreserve: ["language"],
-    }).parse() as ReadabilityResult | null;
-  }
-
-  // 5) 若启用了哨兵，这里把 Readability 输出里的哨兵字符串删掉
-  let contentHtml: string | null = article?.content ?? null;
-  if (contentHtml && normalizeCjkPunctuation) {
-    contentHtml = stripCjkSentinel(contentHtml);
-  }
-
-  // 6) 走正常路径还是降级路径？
-  let usedFallback = false;
-  if (!contentHtml) {
-    if (!enableFallback) {
+    // 强制 list 但未识别 → 报错；auto 则继续往下走文章管线作为兜底。
+    if (mode === "list") {
       throw new Error(
-        "[html-to-markdown] Readability 未能识别正文，且 enableFallback=false。",
+        "[html-to-markdown] mode=list 但未能识别出列表卡片。请检查页面或改用 mode=auto。",
       );
     }
-    usedFallback = true;
-    contentHtml = fallbackExtract(document, normalizeCjkPunctuation);
   }
 
-  // 7) URL 绝对化 + 二次清洗
-  const cleanedHtml = postProcessHtml(contentHtml, baseUrl);
+  // 3) 文章管线（复用已预清洗的 document，避免重复解析）
+  const articleResult = extractArticleFromDocument(
+    document,
+    baseUrl,
+    lang,
+    options,
+  );
+  return { ...articleResult, mode: "article" };
+}
 
-  // 8) Turndown 转 Markdown
-  const turndownService = buildTurndownService(turndownOptions);
-  let markdown = turndownService.turndown(cleanedHtml);
+// ---------------------------------------------------------------------------
+// 列表 / Feed 管线适配层
+// ---------------------------------------------------------------------------
 
-  // 9) 后处理：空白压缩、去首尾空白
-  markdown = squeezeBlankLines(markdown).trim();
+interface FeedPipelineOptions {
+  listMinItems: number;
+  listOutput: FeedOutputStyle;
+  includeTitle: boolean;
+  includeSource: boolean;
+}
 
-  // 10) 拼接顶部元信息
-  const title =
-    sanitizeTitle(article?.title) ?? extractFallbackTitle(document);
-  const byline = sanitizeTitle(article?.byline);
-  const excerpt = sanitizeTitle(article?.excerpt);
-  const siteName = sanitizeTitle(article?.siteName);
+/**
+ * 把 feed.ts 的结构化输出适配成 ExtractedArticle 形态，便于上层透明使用。
+ * 失败返回 null（让上层决定是否回退到文章管线）。
+ */
+function runFeedPipeline(
+  document: Document,
+  baseUrl: string,
+  lang: string | null,
+  opts: FeedPipelineOptions,
+): ExtractedArticle | null {
+  const feed = extractFeed(document, baseUrl, {
+    listMinItems: opts.listMinItems,
+  });
+  if (!feed) return null;
 
-  if (includeSource) {
-    markdown = `> Source: <${baseUrl}>\n\n${markdown}`;
-  }
-  if (includeTitle && title) {
-    markdown = `# ${title}\n\n${markdown}`;
+  let markdown = renderFeedMarkdown(feed, opts.listOutput);
+  // JSON 输出本身就是一个完整对象，外面不再叠加 title/source。
+  if (opts.listOutput !== "json") {
+    if (opts.includeSource) {
+      markdown = `> Source: <${baseUrl}>\n\n${markdown}`;
+    }
+    if (opts.includeTitle && feed.pageTitle) {
+      markdown = `# ${feed.pageTitle}\n\n${markdown}`;
+    }
   }
 
   return {
-    title,
-    byline,
-    excerpt,
-    siteName,
+    title: feed.pageTitle,
+    byline: null,
+    excerpt: null,
+    siteName: feed.siteName,
     lang,
-    contentHtml: cleanedHtml,
+    contentHtml: "",
     markdown,
-    usedFallback,
+    usedFallback: false,
+    mode: "list",
+    feed,
   };
-}
-
-// ---------------------------------------------------------------------------
-// 阶段函数
-// ---------------------------------------------------------------------------
-
-function preStrip(document: Document, extraSelectors: string[]): void {
-  const selector = [
-    HARD_STRIP_SELECTOR,
-    DEFAULT_POST_STRIP_SELECTOR,
-    ...extraSelectors,
-  ]
-    .filter(Boolean)
-    .join(",");
-  document.querySelectorAll(selector).forEach((el) => el.remove());
-}
-
-/**
- * 把 `<code class="language-ts">` 的语言标识迁移到 `data-lang`，
- * 供 Readability 剥离 class 后仍可恢复。
- */
-function preserveCodeLanguage(document: Document): void {
-  document.querySelectorAll("code[class], pre[class]").forEach((el) => {
-    if (el.hasAttribute("data-lang")) return;
-    const classList = el.getAttribute("class")?.split(/\s+/) ?? [];
-    for (const cls of classList) {
-      const m = cls.match(/^(?:language|lang|hljs-language)-([\w+-]+)$/);
-      if (m) {
-        el.setAttribute("data-lang", m[1]);
-        return;
-      }
-    }
-  });
-}
-
-/**
- * 给 body 内所有文本节点里的中文标点「追加」哨兵序列 `\u200c,`。
- * 这不会改动任何原有字符，也不会影响 href / src 等属性。
- */
-function appendCjkSentinel(document: Document): void {
-  const root = document.body ?? document.documentElement;
-  const walker = document.createTreeWalker(root, 0x4 /* SHOW_TEXT */);
-  let node = walker.nextNode();
-  while (node) {
-    const text = node.nodeValue ?? "";
-    if (text && CJK_PUNCT_REGEX.test(text)) {
-      CJK_PUNCT_REGEX.lastIndex = 0;
-      node.nodeValue = text.replace(CJK_PUNCT_REGEX, `$1${CJK_SENTINEL}`);
-    }
-    node = walker.nextNode();
-  }
-}
-
-/** 移除 HTML 字符串里所有哨兵序列。 */
-function stripCjkSentinel(contentHtml: string): string {
-  // 使用全局 split/join 做精确替换，避免正则特殊字符
-  if (!contentHtml.includes(CJK_SENTINEL)) return contentHtml;
-  return contentHtml.split(CJK_SENTINEL).join("");
-}
-
-/**
- * 降级提取：移除显式的 header/footer/nav/aside 等，直接把剩余 body 当正文。
- * 只在 Readability 判定失败时使用。
- */
-function fallbackExtract(
-  document: Document,
-  normalizedCjk: boolean,
-): string {
-  const doc = document.cloneNode(true) as Document;
-  doc
-    .querySelectorAll(
-      [
-        "header",
-        "footer",
-        "nav",
-        "aside",
-        "form",
-        ".sidebar",
-        "#sidebar",
-        ".header",
-        ".footer",
-        ".nav",
-        ".menu",
-        ".advert",
-        ".ads",
-        ".ad",
-        "[role='navigation']",
-        "[role='banner']",
-        "[role='contentinfo']",
-      ].join(","),
-    )
-    .forEach((el) => el.remove());
-  const html = doc.body ? doc.body.innerHTML : doc.documentElement.innerHTML;
-  return normalizedCjk ? stripCjkSentinel(html) : html;
-}
-
-/**
- * 后处理 HTML：
- *   - 把 img[src] / a[href] / source[srcset] / video[poster] 等绝对化
- *   - 剪掉残留的广告/分享等节点
- *   - 去除空的 <p>、<div>、<span>
- */
-function postProcessHtml(contentHtml: string, baseUrl: string): string {
-  const dom = new JSDOM(`<body>${contentHtml}</body>`, { url: baseUrl });
-  const { document } = dom.window;
-
-  // 二次过滤：残留广告 / 分享按钮
-  document
-    .querySelectorAll(DEFAULT_POST_STRIP_SELECTOR)
-    .forEach((el) => el.remove());
-
-  absolutizeAttr(document, "a", "href", baseUrl);
-  absolutizeAttr(document, "img", "src", baseUrl);
-  absolutizeAttr(document, "img", "data-src", baseUrl, "src");
-  absolutizeAttr(document, "source", "src", baseUrl);
-  absolutizeAttr(document, "video", "src", baseUrl);
-  absolutizeAttr(document, "video", "poster", baseUrl);
-  absolutizeAttr(document, "audio", "src", baseUrl);
-
-  // srcset 需要单独处理：逗号分隔的 URL 列表
-  document.querySelectorAll("img[srcset], source[srcset]").forEach((el) => {
-    const raw = el.getAttribute("srcset");
-    if (!raw) return;
-    const normalized = raw
-      .split(",")
-      .map((part) => {
-        const trimmed = part.trim();
-        if (!trimmed) return "";
-        const [url, descriptor] = trimmed.split(/\s+/, 2);
-        const absolute = safeResolve(url, baseUrl);
-        return descriptor ? `${absolute} ${descriptor}` : absolute;
-      })
-      .filter(Boolean)
-      .join(", ");
-    el.setAttribute("srcset", normalized);
-  });
-
-  pruneEmpty(document);
-
-  return document.body.innerHTML;
-}
-
-function absolutizeAttr(
-  document: Document,
-  tag: string,
-  attr: string,
-  baseUrl: string,
-  writeToAttr: string = attr,
-): void {
-  document.querySelectorAll(`${tag}[${attr}]`).forEach((el) => {
-    const raw = el.getAttribute(attr);
-    if (!raw) return;
-    // 锚点 / 伪协议不解析
-    if (/^(#|javascript:|mailto:|tel:|data:)/i.test(raw)) return;
-    const resolved = safeResolve(raw, baseUrl);
-    el.setAttribute(writeToAttr, resolved);
-  });
-}
-
-function safeResolve(url: string, baseUrl: string): string {
-  try {
-    return new URL(url, baseUrl).href;
-  } catch {
-    return url;
-  }
-}
-
-/** 反复删除空的段落/容器标签。 */
-function pruneEmpty(document: Document): void {
-  const targets = ["p", "div", "span", "section", "article", "li"];
-  let changed = true;
-  let safety = 0;
-  while (changed && safety < 5) {
-    changed = false;
-    safety += 1;
-    for (const tag of targets) {
-      document.querySelectorAll(tag).forEach((el) => {
-        const hasMedia = el.querySelector("img,video,audio,picture,svg,code");
-        if (hasMedia) return;
-        const text = (el.textContent ?? "").replace(/\s|\u00a0/g, "");
-        if (!text && el.childElementCount === 0) {
-          el.remove();
-          changed = true;
-        }
-      });
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Turndown
-// ---------------------------------------------------------------------------
-
-function buildTurndownService(
-  overrides?: TurndownService.Options,
-): TurndownService {
-  const service = new TurndownService({
-    headingStyle: "atx",
-    codeBlockStyle: "fenced",
-    bulletListMarker: "-",
-    emDelimiter: "*",
-    strongDelimiter: "**",
-    linkStyle: "inlined",
-    hr: "---",
-    ...overrides,
-  });
-
-  service.use(gfm);
-
-  // <figcaption> → 斜体说明
-  service.addRule("figcaption", {
-    filter: "figcaption",
-    replacement: (content) => {
-      const trimmed = content.trim();
-      return trimmed ? `\n\n*${trimmed}*\n\n` : "";
-    },
-  });
-
-  // <figure> → 展开子节点
-  service.addRule("figure", {
-    filter: "figure",
-    replacement: (content) => `\n\n${content.trim()}\n\n`,
-  });
-
-  // 带语言标识的 fenced code block
-  service.addRule("fencedCodeWithLang", {
-    filter: (node) => {
-      return (
-        node.nodeName === "PRE" &&
-        node.firstChild !== null &&
-        (node.firstChild as HTMLElement).nodeName === "CODE"
-      );
-    },
-    replacement: (_content, node) => {
-      const codeEl = (node as HTMLElement).firstChild as HTMLElement;
-      const lang = detectLanguage(codeEl) || detectLanguage(node as HTMLElement);
-      const raw = codeEl.textContent ?? "";
-      const fence = "```";
-      return `\n\n${fence}${lang}\n${raw.replace(/\n+$/g, "")}\n${fence}\n\n`;
-    },
-  });
-
-  // 行内 <code>
-  service.addRule("inlineCode", {
-    filter: (node) => {
-      return (
-        node.nodeName === "CODE" &&
-        (!node.parentNode || node.parentNode.nodeName !== "PRE")
-      );
-    },
-    replacement: (_content, node) => {
-      const text = (node as HTMLElement).textContent ?? "";
-      if (!text) return "";
-      const maxBackticks = (text.match(/`+/g) ?? []).reduce(
-        (m, s) => Math.max(m, s.length),
-        0,
-      );
-      const fence = "`".repeat(maxBackticks + 1);
-      const padding = text.startsWith("`") || text.endsWith("`") ? " " : "";
-      return `${fence}${padding}${text}${padding}${fence}`;
-    },
-  });
-
-  // 丢弃纯锚点链接 <a name="..."></a>
-  service.addRule("emptyAnchor", {
-    filter: (node) => {
-      if (node.nodeName !== "A") return false;
-      const el = node as HTMLElement;
-      return !el.getAttribute("href") && !el.textContent?.trim();
-    },
-    replacement: () => "",
-  });
-
-  return service;
-}
-
-function detectLanguage(codeEl: HTMLElement): string {
-  // data-lang 最可靠（已在 preserveCodeLanguage 阶段保留）
-  const dataLang = codeEl.getAttribute("data-lang");
-  if (dataLang) return dataLang;
-
-  const classList = codeEl.getAttribute("class")?.split(/\s+/) ?? [];
-  for (const cls of classList) {
-    const match = cls.match(/^(?:language|lang|hljs-language)-([\w+-]+)$/);
-    if (match) return match[1];
-  }
-  return "";
-}
-
-// ---------------------------------------------------------------------------
-// 杂项
-// ---------------------------------------------------------------------------
-
-function squeezeBlankLines(text: string): string {
-  return text
-    .replace(/\r\n/g, "\n")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n");
-}
-
-function sanitizeTitle(raw?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  return trimmed ? trimmed : null;
-}
-
-function extractFallbackTitle(document: Document): string | null {
-  const candidates: Array<string | null | undefined> = [
-    document
-      .querySelector('meta[property="og:title"]')
-      ?.getAttribute("content"),
-    document
-      .querySelector('meta[name="twitter:title"]')
-      ?.getAttribute("content"),
-    document.querySelector("title")?.textContent,
-    document.querySelector("h1")?.textContent,
-  ];
-  for (const c of candidates) {
-    const cleaned = c?.trim();
-    if (cleaned) return cleaned;
-  }
-  return null;
-}
-
-/** Readability.parse() 返回类型在 d.ts 中未完整暴露；按实际字段定义。 */
-interface ReadabilityResult {
-  title: string;
-  byline: string | null;
-  dir: string | null;
-  lang: string | null;
-  content: string;
-  textContent: string;
-  length: number;
-  excerpt: string;
-  siteName: string | null;
-  publishedTime: string | null;
 }

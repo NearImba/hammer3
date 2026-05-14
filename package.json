@@ -5,12 +5,15 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
-    "html2md": "dist/cli.js"
+    "html2md": "dist/cli.js",
+    "html2md-serve": "dist/server.js"
   },
   "scripts": {
     "build": "tsc",
     "dev": "ts-node src/cli.ts",
     "start": "node dist/cli.js",
+    "serve": "ts-node src/server.ts",
+    "serve:built": "node dist/server.js",
     "test": "ts-node examples/run-example.ts",
     "clean": "rimraf dist"
   },
@@ -29,11 +32,17 @@
     "turndown-plugin-gfm": "^1.0.2"
   },
   "devDependencies": {
+    "@playwright/test": "^1.60.0",
     "@types/jsdom": "^21.1.7",
     "@types/node": "^20.14.0",
     "@types/turndown": "^5.0.4",
     "rimraf": "^5.0.7",
     "ts-node": "^10.9.2",
     "typescript": "^5.4.5"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.60.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2"
   }
 }
