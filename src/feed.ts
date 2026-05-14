@@ -1,13 +1,11 @@
 /**
- * 列表页 / Feed 类页面提取管线
+ * 列表 / Feed 页提取
  *
- * 与文章详情页（Readability）正交：当页面是「N 个重复卡片」组成的索引页时，
- * Readability 会因为「文字密度低 + 链接密度高」把所有条目识别为噪音，
- * 这里用「重复兄弟检测 + 字段启发式」补这条路径。
+ * 职责：把一个「文章列表 / 索引页」的 HTML 提取为 `{ title, items[] }`。
  *
  * 提取策略（优先级从高到低）：
  *   1) JSON-LD 嗅探：解析 <script type="application/ld+json"> 中的 ItemList
- *   2) 通用启发式：扫描 DOM，找出连续 ≥ N 个同签名兄弟组成的「卡片组」
+ *   2) 通用启发式：扫描 DOM，找出 ≥ N 个同签名兄弟组成的「卡片组」
  *
  * 全程确定性，不依赖任何 LLM。
  */
@@ -17,70 +15,63 @@
 // ---------------------------------------------------------------------------
 
 export interface FeedItem {
+  /** 文章标题 */
   title: string;
-  url: string;
-  summary?: string;
-  image?: string;
-  author?: string;
-  date?: string;
-  tags?: string[];
-  metrics?: {
-    likes?: number;
-    comments?: number;
-    views?: number;
-  };
+  /** 文章小结，没有为空字符串 */
+  summary: string;
+  /** 文章详情页链接 */
+  link: string;
+  /** 文章日期（取最接近的字符串） */
+  date: string;
+  /** 文章标签 */
+  tag: string[];
 }
 
-export interface FeedExtractResult {
-  pageTitle: string | null;
-  siteName: string | null;
+export interface FeedResult {
+  /** 页面标题 */
+  title: string;
+  /** 文章卡片 */
   items: FeedItem[];
-  /** 命中的提取路径，用于排错。 */
-  source: "json-ld" | "heuristic";
 }
-
-export type FeedOutputStyle = "simple" | "table" | "card" | "json";
 
 export interface FeedExtractOptions {
   /** 重复兄弟的最少条目数，低于此数视为噪音；默认 5。 */
-  listMinItems?: number;
-}
-
-export interface DetectListOptions extends FeedExtractOptions {
+  minItems?: number;
   /** 链接密度阈值，超过则倾向判定为列表页；默认 0.5。 */
   linkDensityThreshold?: number;
 }
+
+const DEFAULT_MIN_ITEMS = 5;
+const DEFAULT_LINK_DENSITY_THRESHOLD = 0.5;
 
 // ---------------------------------------------------------------------------
 // 模式探测
 // ---------------------------------------------------------------------------
 
 /**
- * 给定一个（已经过 preStrip 的）Document，判定它更像「列表页」还是「文章页」。
+ * 判断（已经过 preStrip 的）Document 是否更像「列表页」。
  *
  * 任一强信号命中即返回 true：
  *   • 含可解析的 JSON-LD ItemList
- *   • 链接密度过高（导航 / 卡片墙）
  *   • 能找到一组 ≥ N 个的重复兄弟卡片
+ *   • 链接密度过高（导航 / 卡片墙）
  */
-export function detectListMode(
+export function detectFeed(
   document: Document,
-  opts: DetectListOptions = {},
+  opts: FeedExtractOptions = {},
 ): boolean {
-  const { listMinItems = 5, linkDensityThreshold = 0.5 } = opts;
+  const minItems = opts.minItems ?? DEFAULT_MIN_ITEMS;
+  const threshold = opts.linkDensityThreshold ?? DEFAULT_LINK_DENSITY_THRESHOLD;
 
   if (extractFromJsonLd(document, "https://placeholder.local").length > 0) {
     return true;
   }
-
-  if (findRepeatingGroup(document, listMinItems)) {
+  if (findRepeatingGroup(document, minItems)) {
     return true;
   }
-
-  if (computeLinkDensity(document) > linkDensityThreshold) {
+  if (computeLinkDensity(document) > threshold) {
     return true;
   }
-
   return false;
 }
 
@@ -89,26 +80,26 @@ export function detectListMode(
 // ---------------------------------------------------------------------------
 
 /**
- * 从已构建好的 Document 中提取列表。失败返回 null。
+ * 从已构建好的 Document 中提取列表。命中即返回，失败返回 null。
  */
-export function extractFeed(
+export function extractFeedFromDocument(
   document: Document,
   baseUrl: string,
   opts: FeedExtractOptions = {},
-): FeedExtractResult | null {
-  const { listMinItems = 5 } = opts;
+): FeedResult | null {
+  const minItems = opts.minItems ?? DEFAULT_MIN_ITEMS;
 
+  // 1) JSON-LD 优先
   const jsonItems = extractFromJsonLd(document, baseUrl);
   if (jsonItems.length > 0) {
     return {
-      pageTitle: extractPageTitle(document),
-      siteName: extractSiteName(document),
+      title: extractPageTitle(document) ?? "",
       items: jsonItems,
-      source: "json-ld",
     };
   }
 
-  const group = findRepeatingGroup(document, listMinItems);
+  // 2) 重复兄弟启发式
+  const group = findRepeatingGroup(document, minItems);
   if (!group) return null;
 
   const items: FeedItem[] = [];
@@ -116,123 +107,12 @@ export function extractFeed(
     const item = extractItemFields(card, baseUrl);
     if (item) items.push(item);
   }
-
   if (items.length === 0) return null;
 
   return {
-    pageTitle: extractPageTitle(document),
-    siteName: extractSiteName(document),
+    title: extractPageTitle(document) ?? "",
     items,
-    source: "heuristic",
   };
-}
-
-// ---------------------------------------------------------------------------
-// 渲染
-// ---------------------------------------------------------------------------
-
-/**
- * 把结构化 FeedExtractResult 渲染为 Markdown / JSON。
- * 不带顶部 H1 标题与 Source 注释，由调用方按 includeTitle/includeSource 决定。
- */
-export function renderFeedMarkdown(
-  feed: FeedExtractResult,
-  style: FeedOutputStyle = "simple",
-): string {
-  switch (style) {
-    case "json":
-      return JSON.stringify(feed, null, 2);
-    case "table":
-      return renderTable(feed);
-    case "card":
-      return renderCard(feed);
-    case "simple":
-    default:
-      return renderSimple(feed);
-  }
-}
-
-function renderSimple(feed: FeedExtractResult): string {
-  const lines: string[] = [];
-  feed.items.forEach((item, idx) => {
-    const head = `${idx + 1}. [${escapeMd(item.title)}](${item.url})`;
-    const meta = formatMeta(item);
-    const summary = item.summary ? `\n   > ${escapeMd(item.summary)}` : "";
-    lines.push(meta ? `${head} — ${meta}${summary}` : `${head}${summary}`);
-  });
-  return lines.join("\n");
-}
-
-function renderCard(feed: FeedExtractResult): string {
-  const blocks: string[] = [];
-  feed.items.forEach((item) => {
-    const lines: string[] = [];
-    lines.push(`## [${escapeMd(item.title)}](${item.url})`);
-    if (item.image) lines.push(`\n![](${item.image})`);
-    if (item.summary) lines.push(`\n> ${escapeMd(item.summary)}`);
-    const meta = formatMeta(item);
-    if (meta) lines.push(`\n— ${meta}`);
-    blocks.push(lines.join("\n"));
-  });
-  return blocks.join("\n\n");
-}
-
-function renderTable(feed: FeedExtractResult): string {
-  const hasAuthor = feed.items.some((i) => i.author);
-  const hasDate = feed.items.some((i) => i.date);
-  const hasLikes = feed.items.some((i) => i.metrics?.likes !== undefined);
-  const hasComments = feed.items.some(
-    (i) => i.metrics?.comments !== undefined,
-  );
-  const hasViews = feed.items.some((i) => i.metrics?.views !== undefined);
-
-  const headers = ["标题"];
-  if (hasAuthor) headers.push("作者");
-  if (hasDate) headers.push("时间");
-  if (hasLikes) headers.push("👍");
-  if (hasComments) headers.push("💬");
-  if (hasViews) headers.push("👁");
-
-  const lines: string[] = [];
-  lines.push(`| ${headers.join(" | ")} |`);
-  lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
-
-  for (const item of feed.items) {
-    const row: string[] = [
-      `[${escapeTable(item.title)}](${item.url})`,
-    ];
-    if (hasAuthor) row.push(escapeTable(item.author ?? ""));
-    if (hasDate) row.push(escapeTable(item.date ?? ""));
-    if (hasLikes) row.push(formatNumber(item.metrics?.likes));
-    if (hasComments) row.push(formatNumber(item.metrics?.comments));
-    if (hasViews) row.push(formatNumber(item.metrics?.views));
-    lines.push(`| ${row.join(" | ")} |`);
-  }
-  return lines.join("\n");
-}
-
-function formatMeta(item: FeedItem): string {
-  const parts: string[] = [];
-  if (item.author) parts.push(item.author);
-  if (item.date) parts.push(item.date);
-  if (item.metrics?.likes !== undefined) parts.push(`👍 ${item.metrics.likes}`);
-  if (item.metrics?.comments !== undefined)
-    parts.push(`💬 ${item.metrics.comments}`);
-  if (item.metrics?.views !== undefined) parts.push(`👁 ${item.metrics.views}`);
-  if (item.tags && item.tags.length > 0) parts.push(item.tags.join(", "));
-  return parts.join(" · ");
-}
-
-function escapeMd(s: string): string {
-  return s.replace(/\s+/g, " ").trim();
-}
-
-function escapeTable(s: string): string {
-  return s.replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
-}
-
-function formatNumber(n: number | undefined): string {
-  return n === undefined ? "" : String(n);
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +151,7 @@ function collectItemLists(node: unknown, out: unknown[]): void {
     return;
   }
   const obj = node as Record<string, unknown>;
-  const type = obj["@type"];
-  if (isListType(type)) {
+  if (isListType(obj["@type"])) {
     const elements = obj.itemListElement;
     if (Array.isArray(elements)) {
       for (const el of elements) out.push(el);
@@ -305,60 +184,40 @@ function jsonLdElementToFeedItem(
       ? (node.item as Record<string, unknown>)
       : node;
 
-  const url = safeResolve(
+  const link = safeResolve(
     stringOf(inner.url) ?? stringOf(inner["@id"]) ?? "",
     baseUrl,
   );
   const title = (stringOf(inner.name) ?? stringOf(inner.headline) ?? "").trim();
-  if (!title || !url) return null;
+  if (!title || !link) return null;
 
-  const item: FeedItem = { title, url };
-
-  const desc = stringOf(inner.description);
-  if (desc) item.summary = desc.trim();
-
-  const image = jsonLdExtractImage(inner.image, baseUrl);
-  if (image) item.image = image;
-
-  const author = jsonLdExtractAuthor(inner.author);
-  if (author) item.author = author;
-
+  const summary = (stringOf(inner.description) ?? "").trim();
   const date =
     stringOf(inner.datePublished) ??
     stringOf(inner.dateCreated) ??
-    stringOf(inner.dateModified);
-  if (date) item.date = date;
+    stringOf(inner.dateModified) ??
+    "";
 
-  return item;
+  const tag = jsonLdExtractTags(inner.keywords);
+
+  return { title, summary, link, date, tag };
 }
 
-function jsonLdExtractImage(value: unknown, baseUrl: string): string | undefined {
-  if (typeof value === "string") return safeResolve(value, baseUrl);
-  if (Array.isArray(value) && value.length > 0) {
-    const first = value[0];
-    if (typeof first === "string") return safeResolve(first, baseUrl);
-    if (first && typeof first === "object") {
-      const url = stringOf((first as Record<string, unknown>).url);
-      if (url) return safeResolve(url, baseUrl);
+function jsonLdExtractTags(value: unknown): string[] {
+  if (typeof value === "string") {
+    return value
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (Array.isArray(value)) {
+    const out: string[] = [];
+    for (const v of value) {
+      if (typeof v === "string" && v.trim()) out.push(v.trim());
     }
+    return out;
   }
-  if (value && typeof value === "object") {
-    const url = stringOf((value as Record<string, unknown>).url);
-    if (url) return safeResolve(url, baseUrl);
-  }
-  return undefined;
-}
-
-function jsonLdExtractAuthor(value: unknown): string | undefined {
-  if (typeof value === "string") return value.trim() || undefined;
-  if (Array.isArray(value) && value.length > 0) {
-    return jsonLdExtractAuthor(value[0]);
-  }
-  if (value && typeof value === "object") {
-    const name = stringOf((value as Record<string, unknown>).name);
-    if (name) return name.trim() || undefined;
-  }
-  return undefined;
+  return [];
 }
 
 function stringOf(v: unknown): string | undefined {
@@ -379,7 +238,7 @@ interface RepeatingGroup {
  * 扫描所有元素，找出「连续 ≥ N 个同签名兄弟」构成的最佳卡片组。
  *
  * 「签名」= tagName + 归一化后的 class 集合。
- * 评分综合考虑：条目数、平均文本长度、链接覆盖率、图片覆盖率。
+ * 评分综合：条目数、平均文本长度、链接覆盖率、图片覆盖率。
  */
 function findRepeatingGroup(
   document: Document,
@@ -428,7 +287,6 @@ function groupBySignature(children: Element[]): Element[][] {
   return groups;
 }
 
-/** 元素签名：tagName + 归一化后的关键 class，对 CSS-in-JS 的随机后缀有一定鲁棒性。 */
 function signatureOf(el: Element): string {
   const tag = el.tagName.toLowerCase();
   const raw = (el.getAttribute("class") ?? "").split(/\s+/);
@@ -444,10 +302,9 @@ function signatureOf(el: Element): string {
 function normalizeClass(c: string): string {
   if (!c) return "";
   if (c.length > 32) return ""; // 大概率是哈希
-  if (/^_/.test(c)) return ""; // CSS Module 的私有前缀
+  if (/^_/.test(c)) return ""; // CSS Module 私有前缀
   if (/^css-[a-z0-9]+$/i.test(c)) return ""; // emotion 风格
   if (/^[a-z0-9_-]+__[a-z0-9_-]+--[a-z0-9_-]+$/i.test(c)) {
-    // BEM 修饰符差异较大，统一取 block__element 部分
     return c.replace(/--[a-z0-9_-]+$/i, "");
   }
   if (/-[a-f0-9]{5,}$/i.test(c)) return c.replace(/-[a-f0-9]{5,}$/i, "");
@@ -491,30 +348,16 @@ function scoreGroup(items: Element[]): number {
 function extractItemFields(card: Element, baseUrl: string): FeedItem | null {
   const title = extractTitle(card);
   if (!title) return null;
-  const url = extractUrl(card, title, baseUrl);
-  if (!url) return null;
+  const link = extractLink(card, title, baseUrl);
+  if (!link) return null;
 
-  const item: FeedItem = { title, url };
-
-  const summary = extractSummary(card, title);
-  if (summary) item.summary = summary;
-
-  const image = extractImage(card, baseUrl);
-  if (image) item.image = image;
-
-  const author = extractAuthor(card);
-  if (author) item.author = author;
-
-  const date = extractDate(card);
-  if (date) item.date = date;
-
-  const tags = extractTags(card);
-  if (tags) item.tags = tags;
-
-  const metrics = extractMetrics(card);
-  if (metrics) item.metrics = metrics;
-
-  return item;
+  return {
+    title,
+    link,
+    summary: extractSummary(card, title),
+    date: extractDate(card),
+    tag: extractTags(card),
+  };
 }
 
 function extractTitle(card: Element): string {
@@ -536,7 +379,7 @@ function extractTitle(card: Element): string {
   return collapse(longest);
 }
 
-function extractUrl(card: Element, title: string, baseUrl: string): string {
+function extractLink(card: Element, title: string, baseUrl: string): string {
   const links = Array.from(card.querySelectorAll("a[href]"));
 
   for (const a of links) {
@@ -555,7 +398,7 @@ function extractUrl(card: Element, title: string, baseUrl: string): string {
   return "";
 }
 
-function extractSummary(card: Element, title: string): string | undefined {
+function extractSummary(card: Element, title: string): string {
   const candidates = card.querySelectorAll("p,div,span");
   let best = "";
   candidates.forEach((el) => {
@@ -567,41 +410,10 @@ function extractSummary(card: Element, title: string): string | undefined {
     if (text.length < 20 || text.length > 500) return;
     if (text.length > best.length) best = text;
   });
-  return best || undefined;
+  return best;
 }
 
-function extractImage(card: Element, baseUrl: string): string | undefined {
-  const imgs = Array.from(card.querySelectorAll("img"));
-  for (const img of imgs) {
-    const src =
-      img.getAttribute("src") ||
-      img.getAttribute("data-src") ||
-      img.getAttribute("data-original") ||
-      img.getAttribute("data-lazy-src");
-    if (!src) continue;
-    if (/^data:image\/[^;]+;base64,/i.test(src) && src.length < 200) continue;
-    const w = parseInt(img.getAttribute("width") ?? "", 10);
-    const h = parseInt(img.getAttribute("height") ?? "", 10);
-    if ((Number.isFinite(w) && w > 0 && w < 40) || (Number.isFinite(h) && h > 0 && h < 40)) {
-      continue;
-    }
-    return safeResolve(src, baseUrl);
-  }
-  return undefined;
-}
-
-function extractAuthor(card: Element): string | undefined {
-  const el =
-    card.querySelector("[rel='author']") ??
-    card.querySelector("[class*='author' i]") ??
-    card.querySelector("[class*='username' i]") ??
-    card.querySelector("[class*='nickname' i]");
-  if (!el) return undefined;
-  const t = collapse((el.textContent ?? "").trim());
-  return t && t.length < 80 ? t : undefined;
-}
-
-function extractDate(card: Element): string | undefined {
+function extractDate(card: Element): string {
   const time = card.querySelector("time");
   if (time) {
     const dt = time.getAttribute("datetime");
@@ -617,10 +429,10 @@ function extractDate(card: Element): string | undefined {
     const t = collapse((el.textContent ?? "").trim());
     if (t && t.length < 50) return t;
   }
-  return undefined;
+  return "";
 }
 
-function extractTags(card: Element): string[] | undefined {
+function extractTags(card: Element): string[] {
   const els = card.querySelectorAll(
     "[class*='tag' i] a, a[rel='tag'], [class*='category' i] a, [class*='label' i] a",
   );
@@ -633,36 +445,7 @@ function extractTags(card: Element): string[] | undefined {
     seen.add(t);
     tags.push(t);
   });
-  return tags.length > 0 ? tags : undefined;
-}
-
-function extractMetrics(card: Element): FeedItem["metrics"] | undefined {
-  const text = card.textContent ?? "";
-  const metrics: NonNullable<FeedItem["metrics"]> = {};
-  let hit = false;
-
-  const patterns: Array<[RegExp, keyof NonNullable<FeedItem["metrics"]>]> = [
-    [/(\d[\d,.]*)\s*(?:点赞|赞同|赞|likes?)/i, "likes"],
-    [/(\d[\d,.]*)\s*(?:评论|回复|comments?)/i, "comments"],
-    [/(\d[\d,.]*)\s*(?:阅读|浏览|views?)/i, "views"],
-  ];
-  for (const [re, key] of patterns) {
-    const m = text.match(re);
-    if (!m) continue;
-    const n = parseLooseNumber(m[1]);
-    if (n !== null) {
-      metrics[key] = n;
-      hit = true;
-    }
-  }
-  return hit ? metrics : undefined;
-}
-
-function parseLooseNumber(raw: string): number | null {
-  const cleaned = raw.replace(/,/g, "").trim();
-  // 简化处理：忽略 "1.2k" 这类形式（后续可扩展）
-  const n = parseFloat(cleaned);
-  return Number.isFinite(n) ? Math.round(n) : null;
+  return tags;
 }
 
 // ---------------------------------------------------------------------------
@@ -683,14 +466,6 @@ function extractPageTitle(document: Document): string | null {
     if (t) return t;
   }
   return null;
-}
-
-function extractSiteName(document: Document): string | null {
-  const c = document
-    .querySelector('meta[property="og:site_name"]')
-    ?.getAttribute("content")
-    ?.trim();
-  return c || null;
 }
 
 // ---------------------------------------------------------------------------
