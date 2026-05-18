@@ -100,15 +100,40 @@ export function extractArticle(html: string, baseUrl: string): ArticleResult {
 }
 
 /**
- * 判断（已经过 preStrip 的）Document 是否更像「单篇文章」。
+ * 文章页强信号探测：命中任一即可一票决定为 article。
  *
- * 直接复用 Readability 的 `isProbablyReaderable`：基于段落数量与文本密度打分，
- * 真实文章页通常返回 true，纯列表/索引页通常返回 false。
+ * 这些都是「站点设计者亲自声明」的元数据/约定俗成的 URL 形式，
+ * 比任何 DOM 启发式都可靠。先于 Readability 与 feed 探测使用。
  *
- * 阈值比文章抽取时（120）保守一点，避免文章信号不够强时盲目压过 feed 路径。
+ * 检测顺序：
+ *   1. JSON-LD `@type` 含 Article / NewsArticle / BlogPosting 等
+ *   2. `<meta property="og:type" content="article">`
+ *   3. `<meta property="article:published_time">` 或 `article:author` 存在
+ *   4. URL 路径符合常见文章模式（/p/123、/article/xxx、/2024/01/01/title 等）
  */
-export function looksLikeArticle(document: Document): boolean {
-  return isProbablyReaderable(document, { minContentLength: 140 });
+export function detectArticleByMeta(
+  document: Document,
+  url: string,
+): boolean {
+  if (hasArticleJsonLd(document)) return true;
+  if (hasArticleOgType(document)) return true;
+  if (hasArticleMeta(document)) return true;
+  if (matchesArticleUrlPattern(url)) return true;
+  return false;
+}
+
+/**
+ * 真去跑一次 Readability，跑出正文返回 ArticleResult，否则 null。
+ * 与 `extractArticleFromDocument` 的区别：本函数不做 body 兜底，专门给
+ * auto 路由用作「这一页 Readability 真识别到了正文」的硬信号。
+ */
+export function tryExtractArticle(
+  document: Document,
+  baseUrl: string,
+): ArticleResult | null {
+  const article = runReadability(document);
+  if (!article || !article.content) return null;
+  return buildArticleResult(document, baseUrl, article);
 }
 
 /**
@@ -138,44 +163,156 @@ export function prepareDocument(
 
 /**
  * 从已预清洗的 Document 中提取文章正文。
+ *
+ * 与 `tryExtractArticle` 不同，本函数**永远返回结果**：Readability 失败时
+ * 退回 `fallbackExtract`（用 body 当正文）。适用于 `mode=article` 强制场景
+ * 与 auto 模式所有判定都没命中时的最终兜底。
  */
 export function extractArticleFromDocument(
   document: Document,
   baseUrl: string,
 ): ArticleResult {
-  // 1) Readability 解析（克隆文档以避免被清空）
+  const article = runReadability(document);
+  return buildArticleResult(document, baseUrl, article);
+}
+
+// ---------------------------------------------------------------------------
+// 内部：Readability 调用 + 共享后处理
+// ---------------------------------------------------------------------------
+
+function runReadability(document: Document): ReadabilityResult | null {
   const documentClone = document.cloneNode(true) as Document;
-  const readable = isProbablyReaderable(documentClone, {
-    minContentLength: 120,
-  });
-
-  let article: ReadabilityResult | null = null;
-  if (readable) {
-    article = new Readability(documentClone, {
-      keepClasses: false,
-      disableJSONLD: false,
-      classesToPreserve: ["language"],
-    }).parse() as ReadabilityResult | null;
+  if (!isProbablyReaderable(documentClone, { minContentLength: 120 })) {
+    return null;
   }
+  return new Readability(documentClone, {
+    keepClasses: false,
+    disableJSONLD: false,
+    classesToPreserve: ["language"],
+  }).parse() as ReadabilityResult | null;
+}
 
-  // 2) 走正常路径还是降级路径
-  let contentHtml: string | null = article?.content ?? null;
-  if (!contentHtml) {
-    contentHtml = fallbackExtract(document);
-  }
-
-  // 3) URL 绝对化 + 二次清洗
+function buildArticleResult(
+  document: Document,
+  baseUrl: string,
+  article: ReadabilityResult | null,
+): ArticleResult {
+  const contentHtml = article?.content ?? fallbackExtract(document);
   const cleanedHtml = postProcessHtml(contentHtml, baseUrl);
 
-  // 4) Turndown 转 Markdown
   const turndown = buildTurndownService();
   const markdown = squeezeBlankLines(turndown.turndown(cleanedHtml)).trim();
 
-  // 5) 标题：Readability → og:title → <title> → h1
   const title =
     sanitizeTitle(article?.title) ?? extractFallbackTitle(document) ?? "";
 
   return { title, markdown };
+}
+
+// ---------------------------------------------------------------------------
+// 文章强信号探测：实现细节
+// ---------------------------------------------------------------------------
+
+/** 常见 article 路径模式：xxx/<key>/<slug-or-id>。 */
+const ARTICLE_URL_KEYS = [
+  "p",
+  "article",
+  "articles",
+  "post",
+  "posts",
+  "blog",
+  "blogs",
+  "news",
+  "story",
+  "stories",
+  "entry",
+  "item",
+  "detail",
+  "view",
+] as const;
+const ARTICLE_URL_KEY_RE = new RegExp(
+  `/(?:${ARTICLE_URL_KEYS.join("|")})/[^/?#]+`,
+  "i",
+);
+/** 日期型博客路径：/2024/01/01/title 之类。 */
+const ARTICLE_URL_DATE_RE = /\/\d{4}\/\d{1,2}\/\d{1,2}\/[^/?#]+/;
+
+function matchesArticleUrlPattern(url: string): boolean {
+  let pathname: string;
+  try {
+    pathname = new URL(url).pathname;
+  } catch {
+    return false;
+  }
+  if (ARTICLE_URL_KEY_RE.test(pathname)) return true;
+  if (ARTICLE_URL_DATE_RE.test(pathname)) return true;
+  return false;
+}
+
+function hasArticleOgType(document: Document): boolean {
+  const type = document
+    .querySelector('meta[property="og:type"]')
+    ?.getAttribute("content")
+    ?.trim()
+    .toLowerCase();
+  // og:type 的 "article" / "news" / "blog" 这几类官方/约定俗成都是详情页
+  return type === "article" || type === "news" || type === "blog";
+}
+
+function hasArticleMeta(document: Document): boolean {
+  return !!document.querySelector(
+    [
+      'meta[property="article:published_time"]',
+      'meta[property="article:modified_time"]',
+      'meta[property="article:author"]',
+      'meta[name="article:published_time"]',
+      'meta[name="pubdate"]',
+      'meta[itemprop="datePublished"]',
+    ].join(","),
+  );
+}
+
+function hasArticleJsonLd(document: Document): boolean {
+  const scripts = document.querySelectorAll(
+    'script[type="application/ld+json"]',
+  );
+  for (const script of Array.from(scripts)) {
+    const raw = (script.textContent ?? "").trim();
+    if (!raw) continue;
+    try {
+      // 有些站会用 HTML 注释包裹 JSON-LD，去掉一层
+      const stripped = raw
+        .replace(/^<!--/, "")
+        .replace(/-->$/, "")
+        .trim();
+      const data = JSON.parse(stripped);
+      if (jsonLdHasArticleType(data)) return true;
+    } catch {
+      /* 单个 JSON-LD 块解析失败不影响其他块 */
+    }
+  }
+  return false;
+}
+
+const ARTICLE_TYPE_RE =
+  /^(?:NewsArticle|Article|BlogPosting|Report|TechArticle|ScholarlyArticle|OpinionNewsArticle|AnalysisNewsArticle|ReportageNewsArticle|BackgroundNewsArticle|SocialMediaPosting|LiveBlogPosting)$/i;
+
+function jsonLdHasArticleType(node: unknown): boolean {
+  if (!node) return false;
+  if (Array.isArray(node)) return node.some(jsonLdHasArticleType);
+  if (typeof node !== "object") return false;
+  const obj = node as Record<string, unknown>;
+  const type = obj["@type"];
+  if (typeof type === "string" && ARTICLE_TYPE_RE.test(type)) return true;
+  if (
+    Array.isArray(type) &&
+    type.some((t) => typeof t === "string" && ARTICLE_TYPE_RE.test(t))
+  ) {
+    return true;
+  }
+  // schema.org 常见把多个对象塞在 @graph 数组里
+  if ("@graph" in obj && jsonLdHasArticleType(obj["@graph"])) return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------

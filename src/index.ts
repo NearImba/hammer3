@@ -11,9 +11,10 @@
 
 import { fetchHtml } from "./fetcher";
 import {
+  detectArticleByMeta,
   extractArticleFromDocument,
-  looksLikeArticle,
   prepareDocument,
+  tryExtractArticle,
 } from "./article";
 import { detectFeed, extractFeedFromDocument } from "./feed";
 
@@ -82,18 +83,44 @@ export async function crawl(input: CrawlInput): Promise<CrawlResult> {
     return runArticle(document, url);
   }
 
-  // auto：先用 Readability 启发式判断「是否像一篇文章」，是 → 直接走文章管线。
-  // 这一步是必要的：文章详情页常常带导航条/侧边栏/推荐位等同签名兄弟，
-  // 若先跑 detectFeed，会被这些噪音误判成 feed，永远轮不到 Readability 抽正文。
-  if (looksLikeArticle(document)) {
+  // auto：按信号强度从高到低逐级判定。前面的层级越强、越确定，越不需要
+  // 走后面的 DOM 启发式（启发式在带 nav/侧边栏的文章页上最容易翻车）。
+  //
+  //   ┌────────────────────────────────────────────────────────┐
+  //   │ Layer 1: 强信号（站点自己声明的元数据 / URL 形式）     │
+  //   │   - JSON-LD @type 含 Article/NewsArticle/BlogPosting   │
+  //   │   - <meta property="og:type" content="article|news…">  │
+  //   │   - article:published_time 等发布时间 meta             │
+  //   │   - URL 命中 /p/<id>、/article/<…>、/2024/01/01/<…>    │
+  //   │ 命中即返回 article，跳过 Readability 与 feed 探测。    │
+  //   ├────────────────────────────────────────────────────────┤
+  //   │ Layer 2: 真跑 Readability                              │
+  //   │   抽出正文 → article；抽不出 → 继续往下。              │
+  //   ├────────────────────────────────────────────────────────┤
+  //   │ Layer 3: feed 启发式（重复兄弟卡片）                   │
+  //   │   命中且能抽出 items → feed。                          │
+  //   ├────────────────────────────────────────────────────────┤
+  //   │ Layer 4: 兜底走文章管线（fallbackExtract 用 body）     │
+  //   └────────────────────────────────────────────────────────┘
+  if (detectArticleByMeta(document, url)) {
     return runArticle(document, url);
   }
 
-  // 不像文章，再去探测列表特征
+  const article = tryExtractArticle(document, url);
+  if (article) {
+    return {
+      title: article.title,
+      mode: "article",
+      items: [],
+      markdown: article.markdown,
+    };
+  }
+
   if (detectFeed(document)) {
     const feedResult = tryFeed(document, url);
     if (feedResult) return feedResult;
   }
+
   return runArticle(document, url);
 }
 
