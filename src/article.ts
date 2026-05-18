@@ -65,26 +65,122 @@ const HARD_STRIP_SELECTOR = [
   '[style*="visibility: hidden" i]',
 ].join(",");
 
-/** 正文提取后再扫一遍，剔除残留的广告/分享/订阅块。 */
+/**
+ * 正文提取后再扫一遍，剔除残留的广告/分享/订阅/推荐/导航/版权 等噪音块。
+ *
+ * 选择器约定：
+ *   • 优先 `[class~="x"]`（空格分隔的精确 token 匹配），最安全，不会把 "research" 匹成 "search"。
+ *   • 必要时用 `[class*="x-y" i]` / `[class*="x_y" i]`：带分隔符的子串匹配也算安全。
+ *   • 避免无边界的 `[class*="login" i]` 之类，容易误伤（如 "blogin"）。
+ */
 const POST_STRIP_SELECTOR = [
+  // 广告 / 推广
   '[class~="ad"]',
   '[class~="ads"]',
   '[class~="advert"]',
   '[class~="advertisement"]',
   '[class~="advertising"]',
-  "[class*='advert' i]",
-  "[class*='promo' i]",
-  "[id*='advert' i]",
-  "[class*='share' i]",
-  "[class*='social-share' i]",
-  "[class*='social-bar' i]",
-  "[id*='share' i]",
-  "[class*='subscribe' i]",
-  "[class*='newsletter' i]",
-  "[class*='related-post' i]",
-  "[class*='related-article' i]",
+  '[class~="promo"]',
+  '[class~="promotion"]',
+  '[class*="advert" i]',
+  '[class*="ad-" i]',
+  '[class*="-ad-" i]',
+  '[id*="advert" i]',
+  '[aria-label*="advert" i]',
+
+  // 分享 / 社交
+  '[class~="share"]',
+  '[class~="sharebar"]',
+  '[class*="share-" i]',
+  '[class*="-share" i]',
+  '[class*="social-" i]',
+  '[id*="share" i]',
+
+  // 订阅 / newsletter
+  '[class~="subscribe"]',
+  '[class~="newsletter"]',
+  '[class*="subscribe-" i]',
+  '[class*="newsletter-" i]',
+
+  // 推荐 / 相关 / 热门
+  '[class~="related"]',
+  '[class~="recommend"]',
+  '[class~="recommended"]',
+  '[class~="recommendation"]',
+  '[class~="recommendations"]',
+  '[class~="hot"]',
+  '[class~="trending"]',
+  '[class~="more-articles"]',
+  '[class*="related-" i]',
+  '[class*="recommend-" i]',
+  '[class*="hot-" i]',
+  '[class*="popular-" i]',
+
+  // 评论
+  '[class~="comment"]',
+  '[class~="comments"]',
+  '[class*="comment-" i]',
+  '[id*="comment" i]',
+
+  // 站点框架元素 残留（preStrip 已删 nav/header/footer 等标签，
+  // 这里删带这些 class 但不是标签的）
+  '[class~="sidebar"]',
+  '[class~="navbar"]',
+  '[class~="toolbar"]',
+  '[class~="topbar"]',
+  '[class~="breadcrumb"]',
+  '[class~="breadcrumbs"]',
+  '[class~="pagination"]',
+  '[class~="pager"]',
+  '[class*="sidebar-" i]',
+  '[class*="navbar-" i]',
+  '[class*="topbar-" i]',
+  '[class*="footer-" i]',
+  '[class*="header-" i]',
+
+  // 登录 / 注册 / 搜索
+  '[class~="login"]',
+  '[class~="signin"]',
+  '[class~="signup"]',
+  '[class~="register"]',
+  '[class~="login-bar"]',
+  '[class*="login-" i]',
+  '[class*="-login" i]',
+  '[role="search"]',
+  '[role="dialog"]',
+
+  // 版权 / 备案 / 合作伙伴 / 下载 / 二维码
+  '[class~="copyright"]',
+  '[class~="copy-right"]',
+  '[class~="icp"]',
+  '[class~="beian"]',
+  '[class~="partner"]',
+  '[class~="partners"]',
+  '[class~="brand"]',
+  '[class~="brands"]',
+  '[class~="download"]',
+  '[class~="qrcode"]',
+  '[class~="qr-code"]',
+  '[class*="qrcode" i]',
+  '[class*="qr-code" i]',
+  '[class*="partner-" i]',
+  '[class*="copyright-" i]',
+  '[class*="download-" i]',
+  '[class*="app-download" i]',
+  '[class*="footer-info" i]',
+
+  // 投票/评分/作者卡（章末作者推荐区，通常包含作者其它文章列表）
+  '[class~="author-card"]',
+  '[class~="author-box"]',
+  '[class*="author-card" i]',
+  '[class*="author-box" i]',
+  '[class*="article-actions" i]',
+  '[class*="article-footer" i]',
+  '[class*="post-footer" i]',
+  '[class*="vote" i]',
+
+  // ARIA 补充语义
   "[role='complementary']",
-  "[aria-label*='advert' i]",
 ].join(",");
 
 // ---------------------------------------------------------------------------
@@ -343,29 +439,121 @@ function preserveCodeLanguage(document: Document): void {
 }
 
 /**
- * 降级提取：移除显式的 header/footer/nav/aside 等，直接把剩余 body 当正文。
+ * 降级提取：Readability 没识别出正文时的兜底策略。
+ *
+ * 三层尝试，命中即返回：
+ *   1) **语义正文容器** —— `<article>` / `[itemprop="articleBody"]` /
+ *      `*article-content*` / `*post-body*` 等约定俗成的容器
+ *   2) **评分选最大内容块** —— 扫所有 article/section/main/div，按
+ *      `文本长度 × (1 - 链接密度)` 打分，选最高
+ *   3) **body 兜底** —— 都没找到才返回整个 body
+ *
+ * 注意：这里"找正文"的逻辑跟 Readability 的算法不同——Readability 偏好 `<p>`
+ * 段落密度，而很多中国站（36氪、虎嗅等）正文用 `<div>` 套 `<div>`，Readability
+ * 跑不出来。本函数不依赖 `<p>` 数量，能覆盖这类站点。
  */
 function fallbackExtract(document: Document): string {
   const doc = document.cloneNode(true) as Document;
-  // 注意：nav / header / footer 及对应 role 已在 preStrip 阶段统一移除，这里不再列。
-  doc
-    .querySelectorAll(
-      [
-        "aside",
-        "form",
-        ".sidebar",
-        "#sidebar",
-        ".header",
-        ".footer",
-        ".nav",
-        ".menu",
-        ".advert",
-        ".ads",
-        ".ad",
-      ].join(","),
-    )
-    .forEach((el) => el.remove());
-  return doc.body ? doc.body.innerHTML : doc.documentElement.innerHTML;
+  if (!doc.body) return doc.documentElement.innerHTML;
+
+  // 先做一次激进清洗：删掉所有 POST_STRIP 命中的噪音，避免它们参与下面的评分
+  doc.querySelectorAll(POST_STRIP_SELECTOR).forEach((el) => el.remove());
+  doc.querySelectorAll("aside,form").forEach((el) => el.remove());
+
+  // 1) 语义性正文容器
+  const semanticHit = findSemanticArticleContainer(doc);
+  if (semanticHit) return semanticHit.innerHTML;
+
+  // 2) 评分选最大内容块
+  const scoredHit = findBestContentBlock(doc);
+  if (scoredHit) return scoredHit.innerHTML;
+
+  // 3) 兜底：整个 body
+  return doc.body.innerHTML;
+}
+
+/** 约定俗成的语义性正文容器选择器，按可信度从高到低排。 */
+const SEMANTIC_ARTICLE_SELECTORS = [
+  '[itemprop="articleBody"]',
+  '[itemprop="mainContentOfPage"]',
+  'main article',
+  'article[class*="article" i]',
+  'article[class*="post" i]',
+  '[id="article-content"]',
+  '[id="articleContent"]',
+  '[id="article-body"]',
+  '[id="articleBody"]',
+  '[id="post-content"]',
+  '[id="postContent"]',
+  '[id="content"]',
+  '[id="main-content"]',
+  '[id="mainContent"]',
+  '[class~="article-content"]',
+  '[class~="article-body"]',
+  '[class~="article-main"]',
+  '[class~="post-content"]',
+  '[class~="post-body"]',
+  '[class~="entry-content"]',
+  '[class~="markdown-body"]',
+  '[class~="rich-content"]',
+  '[class~="rich_media_content"]', // 微信公众号
+  '[class*="article-content" i]',
+  '[class*="article-body" i]',
+  '[class*="article__content" i]',
+  '[class*="article__body" i]',
+  '[class*="post-content" i]',
+  '[class*="post-body" i]',
+  '[class*="entry-content" i]',
+  'main',
+  '[role="main"]',
+  'article',
+];
+
+function findSemanticArticleContainer(doc: Document): Element | null {
+  let best: { el: Element; score: number } | null = null;
+  for (const sel of SEMANTIC_ARTICLE_SELECTORS) {
+    const candidates = doc.querySelectorAll(sel);
+    for (const el of Array.from(candidates)) {
+      const score = scoreAsContent(el);
+      if (score <= 0) continue;
+      if (!best || score > best.score) best = { el, score };
+    }
+    // 一旦在高可信度选择器里找到合适的，就停手，不要被靠后的宽泛选择器抢走
+    if (best) return best.el;
+  }
+  return null;
+}
+
+function findBestContentBlock(doc: Document): Element | null {
+  let best: { el: Element; score: number } | null = null;
+  const candidates = doc.body.querySelectorAll("article,section,main,div");
+  for (const el of Array.from(candidates)) {
+    // 嵌套容器只看「最里层」的——外层包了一堆有正文的子元素得分会虚高
+    if (el.querySelector("article,section,main")) continue;
+    const score = scoreAsContent(el);
+    if (score <= 0) continue;
+    if (!best || score > best.score) best = { el, score };
+  }
+  return best ? best.el : null;
+}
+
+/**
+ * 给一个候选元素打"是否像正文"的分。
+ * 规则：文本太短 / 链接密度过高 → 0；否则 `文本长度 × (1 - 链接密度)`。
+ */
+function scoreAsContent(el: Element): number {
+  const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+  if (text.length < 200) return 0;
+
+  let linkTextLen = 0;
+  el.querySelectorAll("a").forEach((a) => {
+    linkTextLen += (a.textContent ?? "").replace(/\s+/g, "").length;
+  });
+  const totalLen = text.replace(/\s+/g, "").length || 1;
+  const linkDensity = linkTextLen / totalLen;
+  if (linkDensity > 0.5) return 0;
+
+  return text.length * (1 - linkDensity);
 }
 
 /**
