@@ -10,7 +10,11 @@
  */
 
 import { fetchHtml } from "./fetcher";
-import { extractArticleFromDocument, prepareDocument } from "./article";
+import {
+  extractArticleFromDocument,
+  looksLikeArticle,
+  prepareDocument,
+} from "./article";
 import { detectFeed, extractFeedFromDocument } from "./feed";
 
 // ---------------------------------------------------------------------------
@@ -78,7 +82,14 @@ export async function crawl(input: CrawlInput): Promise<CrawlResult> {
     return runArticle(document, url);
   }
 
-  // auto：先按列表特征探测，命中走 feed，否则走 article
+  // auto：先用 Readability 启发式判断「是否像一篇文章」，是 → 直接走文章管线。
+  // 这一步是必要的：文章详情页常常带导航条/侧边栏/推荐位等同签名兄弟，
+  // 若先跑 detectFeed，会被这些噪音误判成 feed，永远轮不到 Readability 抽正文。
+  if (looksLikeArticle(document)) {
+    return runArticle(document, url);
+  }
+
+  // 不像文章，再去探测列表特征
   if (detectFeed(document)) {
     const feedResult = tryFeed(document, url);
     if (feedResult) return feedResult;

@@ -1,6 +1,6 @@
 curl -X POST http://localhost:3000/crawl \
   -H 'content-type: application/json' \
-  -d '{"url":"https://juejin.cn/","mode":"auto", "chrome": "standalone"}'
+  -d '{"url":"https://juejin.cn/","mode":"auto"}'
 
 curl -X POST http://localhost:3000/crawl \
   -H 'content-type: application/json' \

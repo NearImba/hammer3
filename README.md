@@ -2,9 +2,9 @@
 
 把任意 URL 转换成结构化 JSON：自动判定「文章详情页」还是「文章列表页」，分别返回 `markdown` 或 `items[]`。仅以 HTTP 接口形式暴露。
 
-- 抓取统一走 Playwright + stealth（反检测）
+- 抓取统一走 Playwright
 - 文章模式基于 Readability + Turndown 转 Markdown
-- 列表模式基于 JSON-LD + 重复兄弟启发式提取卡片
+- 列表模式基于重复兄弟启发式提取卡片
 
 ## 安装
 
@@ -17,7 +17,13 @@ npx playwright install chromium
 
 ## 启动服务
 
+
 ```bash
+# 启动chrome
+/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome \
+  --remote-debugging-port=9222 \
+  --user-data-dir=/tmp/chrome-debug-profile
+
 npm run build && npm run serve:built
 # 或开发态
 npm run serve

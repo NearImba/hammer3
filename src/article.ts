@@ -48,6 +48,15 @@ const HARD_STRIP_SELECTOR = [
   "template",
   "link",
   "meta",
+  // 站点框架元素：天然不是正文也不是文章卡片，留着会把 feed 启发式拐到
+  // 导航/页脚的链接墙上，也会污染文章管线（Readability 已有类似规则，
+  // 这里在预清洗阶段统一抹掉）。
+  "nav",
+  "header",
+  "footer",
+  '[role="navigation"]',
+  '[role="banner"]',
+  '[role="contentinfo"]',
   '[aria-hidden="true"]',
   "[hidden]",
   '[style*="display:none" i]',
@@ -88,6 +97,18 @@ const POST_STRIP_SELECTOR = [
 export function extractArticle(html: string, baseUrl: string): ArticleResult {
   const { document } = prepareDocument(html, baseUrl);
   return extractArticleFromDocument(document, baseUrl);
+}
+
+/**
+ * 判断（已经过 preStrip 的）Document 是否更像「单篇文章」。
+ *
+ * 直接复用 Readability 的 `isProbablyReaderable`：基于段落数量与文本密度打分，
+ * 真实文章页通常返回 true，纯列表/索引页通常返回 false。
+ *
+ * 阈值比文章抽取时（120）保守一点，避免文章信号不够强时盲目压过 feed 路径。
+ */
+export function looksLikeArticle(document: Document): boolean {
+  return isProbablyReaderable(document, { minContentLength: 140 });
 }
 
 /**
@@ -189,12 +210,10 @@ function preserveCodeLanguage(document: Document): void {
  */
 function fallbackExtract(document: Document): string {
   const doc = document.cloneNode(true) as Document;
+  // 注意：nav / header / footer 及对应 role 已在 preStrip 阶段统一移除，这里不再列。
   doc
     .querySelectorAll(
       [
-        "header",
-        "footer",
-        "nav",
         "aside",
         "form",
         ".sidebar",
@@ -206,9 +225,6 @@ function fallbackExtract(document: Document): string {
         ".advert",
         ".ads",
         ".ad",
-        "[role='navigation']",
-        "[role='banner']",
-        "[role='contentinfo']",
       ].join(","),
     )
     .forEach((el) => el.remove());
